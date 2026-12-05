@@ -1,74 +1,91 @@
-# FlaskFume
+# FlaskFUME
 
-**Smoke-test a Flask API from its project root.** FlaskFume reads the app’s route table, starts a local server, and sends real HTTP requests with curl. Select one endpoint to inspect its response, or press **A** to run the suite and read the results in order.
+**Test a Flask API from its project root, any path, or a running localhost server.** FlaskFUME reads your app’s route table, starts an isolated local server (or attaches to one already running), and sends real HTTP requests with curl inside a responsive **Textual** terminal dashboard.
 
-![FlaskFume dashboard showing seven passing checks across five HTTP methods, with a PATCH response selected](docs/images/dashboard.png)
+![FlaskFUME wide dashboard showing passing checks, method coverage, and syntax-highlighted JSON response](docs/images/dashboard.png)
 
-[Quick start](#quick-start) · [Running write checks](#running-write-checks) · [Run-all report](#run-all-report) · [Troubleshooting](#troubleshooting)
+[Quick start](#quick-start) · [Responsive side-by-side view](#responsive-side-by-side-view) · [Running write checks](#running-write-checks) · [Run-all report](#run-all-report) · [Troubleshooting](#troubleshooting)
 
 ## Quick start
 
-You’ll need Git, curl, and Python 3.10+ with curses in a macOS or Linux terminal. Install your Flask app’s dependencies in its usual Python environment.
+You’ll need Git, curl, and Python 3.10+ in a macOS or Linux terminal. Install your Flask app’s dependencies in its usual Python environment.
 
-**1. Install the launcher once.**
+**1. Clone and install `ffume` once.**
 
 ```sh
 git clone https://github.com/cross141x/FlaskFume.git
 cd FlaskFume
-mkdir -p ~/.local/bin
-ln -sf "$PWD/smoke-test" ~/.local/bin/smoke-test
+./install.sh
 ```
 
-If your shell can’t find the command, add `export PATH="$HOME/.local/bin:$PATH"` to your shell configuration.
+`install.sh` creates an isolated `.venv` inside the FlaskFUME directory for its Textual UI, symlinks `ffume` into `~/.local/bin` (override with `BIN_DIR=/usr/local/bin ./install.sh`), and leaves your Flask projects' virtual environments untouched. If your shell can’t find `ffume`, add `export PATH="$HOME/.local/bin:$PATH"` to your shell config.
 
-**2. Launch from the API you want to test.**
+**2. Launch `ffume` from anywhere.**
 
 ```sh
+# From inside a Flask project
 cd /path/to/your/flask-project
-smoke-test
+ffume
+
+# Point directly at a Flask project path from any directory
+ffume -p ~/Projects/recipe-box-api
+
+# Auto-detect an already-running localhost Flask server
+ffume --url
+
+# Connect to a specific running server URL
+ffume --url http://localhost:5001
 ```
 
-The launcher uses the project's `venv` or `.venv` if present, otherwise `python3` from your shell. FlaskFume reads the project's `.env` and starts the app on an available loopback port for the session.
+The launcher uses the target project's `venv` or `.venv` if present, reads its `.env`, and starts the app on an available loopback port (or connects directly to `--url`).
 
 | Dashboard key | Action |
 | --- | --- |
-| ↑ / ↓ or **k** / **j** | Select a route |
+| ↑ / ↓ or **k** / **j** (or click) | Select a route |
 | **Enter** | Send one request and inspect its response |
 | **A** or **a** | Run all scheduled checks sequentially |
-| **[** / **]** | Page through the selected response |
-| **q** | Quit |
+| **[** / **]** or **PgUp** / **PgDn** | Page through the selected response |
+| **q** or **Esc** | Quit (or stop an active run) |
+
+## Responsive side-by-side view
+
+Resize your terminal into a narrow split beside your editor and FlaskFUME automatically switches to a stacked vertical layout without truncating routes or responses:
+
+<img src="docs/images/dashboard-slim.png" alt="FlaskFUME slim vertical dashboard for running beside a terminal or editor" width="420">
 
 ## Running write checks
 
-FlaskFume inspects route handlers and local helpers for common JSON fields. For a route such as `PATCH /items/<int:item_id>`, it can create an item through the collection endpoint and use the returned ID. When it recognizes registration and login routes, it can also obtain a bearer token. Custom validation and sign-in flows may need hand-written checks.
+FlaskFUME inspects route handlers and local helpers for common JSON fields. For a route such as `PATCH /recipes/<int:recipe_id>`, it can create a fixture through the collection endpoint and use the returned ID. When it recognizes registration and login routes, it can also obtain a bearer token. Custom validation and sign-in flows may need hand-written checks.
 
 | Target | Command | What runs |
 | --- | --- | --- |
-| Local Flask app with a single Flask-SQLAlchemy SQLite engine | `smoke-test` | GET, POST, PUT, PATCH, and DELETE routes against a temporary database |
-| Local app with another storage setup | `smoke-test` | GET routes without path parameters. Skipped routes are reported. |
-| Disposable local app, including one using raw SQLite | `smoke-test --writes` | Enables write requests against that app’s configured storage |
-| Already-running API | `smoke-test --url http://127.0.0.1:5001` | Discovers routes from the local project and sends read checks to the given URL |
+| Local Flask app with a single Flask-SQLAlchemy SQLite engine | `ffume` | GET, POST, PUT, PATCH, and DELETE routes against a temporary database |
+| Local Flask app at another path | `ffume -p ~/Projects/recipe-box-api` | Discovers and tests routes from the given project directory |
+| Local app with another storage setup | `ffume` | GET routes without path parameters. Skipped routes are reported. |
+| Disposable local app, including one using raw SQLite | `ffume --writes` | Enables write requests against that app’s configured storage |
+| Already-running localhost server (auto-detect) | `ffume --url` | Finds a live localhost server (skipping macOS AirPlay on 5000) and tests its routes |
+| Specific running server URL | `ffume --url http://localhost:5001` | Connects directly to the given URL (uses local routes if in a project or with `-p`, otherwise probes live/OpenAPI routes) |
 
 > **Use disposable data with `--writes`.** A successful DELETE removes a record. Even with a temporary database, application side effects such as sending email still follow your app's configuration.
 
 ## Run-all report
 
-Press **A** from the dashboard. The report lists each request in execution order with its method, resolved path, HTTP status, and response message or body when available. An empty `204` response takes just one line.
+Press **A** from the dashboard. The full-screen report lists each check in execution order with pass/fail badges, HTTP status pills, and pretty-printed syntax-highlighted JSON responses.
 
-![Run-all report showing seven checks in order, including POST returning 201 and DELETE returning 204](docs/images/run-all.png)
+![FlaskFUME Run All Report showing 10 passing checks with syntax-highlighted JSON](docs/images/run-all.png)
 
-Scroll with **↑** / **↓**, page with **PgUp** / **PgDn**, and press **Enter** to return to the dashboard. For a plain terminal summary or a script, run:
+Scroll with **↑** / **↓** (or mouse wheel), page with **PgUp** / **PgDn**, and press **Enter** to return to the dashboard. For a plain terminal summary or CI script, run:
 
 ```sh
-smoke-test --all
+ffume --all
 ```
 
-The summary command exits with `0` if all scheduled checks pass and `1` if a check fails.
+The summary command exits with `0` if all scheduled checks pass and `1` if any check fails.
 
 ## Troubleshooting
 
-- **App won’t load?** Read the startup diagnostic for the entry point, file, line, and original Python exception. If your app uses a custom entry point, try `smoke-test --app mypackage:create_app`.
+- **App won’t load?** Read the startup diagnostic for the entry point, file, line, and original Python exception. For a custom entry point, pass `ffume --app mypackage:create_app`.
 - **HTTP 401 on a read check?** Supply a bearer token through `SMOKE_TOKEN` in your environment or the project's `.env`.
-- **No HTTP status?** Inspect the result detail. Setup can fail before the request is sent, for example if the collection endpoint doesn't return a usable resource ID.
+- **No HTTP status?** Inspect the response detail. Setup can fail before the request is sent if a collection endpoint doesn't return a usable resource ID.
 
-Run `smoke-test --help` for the available flags.
+Run `ffume --help` for all available flags.

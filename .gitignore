@@ -7,11 +7,18 @@ __pycache__/
 .venv/
 venv/
 ENV/
+smoke_test/.venv/
 
 # Environment files
 .env
 .env.*
 !.env.example
+
+# Local databases & logs
+*.sqlite
+*.sqlite3
+*.db
+*.log
 
 # Build artifacts
 build/
@@ -25,5 +32,8 @@ dist/
 .coverage
 htmlcov/
 
-# macOS
+# Editors & OS
+.vscode/
+.idea/
+*.swp
 .DS_Store

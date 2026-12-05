@@ -1,363 +1,797 @@
-"""Curses dashboard for the standalone smoke runner."""
+"""Production Textual dashboard for FlaskFUME."""
 
-import curses
+from __future__ import annotations
+
 import json
 import os
-from queue import Empty, Queue
-from threading import Event, Thread
-import textwrap
-
-from .runner import Result, _execute
+from pathlib import Path
+import sys
+from threading import Event
 
 
-METHOD_COLORS = {"GET": 1, "POST": 2, "PUT": 3, "PATCH": 3, "DELETE": 4}
-PASS_COLOR = 5
-FAIL_COLOR = 6
-MUTED_COLOR = 7
-
-
-def _colors():
-    if not curses.has_colors():
-        return False
+def _ensure_textual_path() -> None:
     try:
-        curses.start_color()
-        curses.use_default_colors()
-        for number, foreground in (
-            (1, curses.COLOR_CYAN), (2, curses.COLOR_GREEN),
-            (3, curses.COLOR_YELLOW), (4, curses.COLOR_MAGENTA),
-            (5, curses.COLOR_GREEN), (6, curses.COLOR_RED),
-            (7, curses.COLOR_BLUE),
-        ):
-            curses.init_pair(number, foreground, -1)
-        return True
-    except curses.error:
-        return False
+        import textual  # noqa: F401
+        return
+    except ImportError:
+        pass
+    roots = []
+    if env_root := os.environ.get("FLASKFUME_ROOT"):
+        roots.append(Path(env_root))
+    roots.append(Path(__file__).resolve().parent.parent)
+    for root in roots:
+        for site in sorted(root.glob(".venv/lib/python*/site-packages")):
+            site_str = str(site)
+            if site_str not in sys.path:
+                sys.path.append(site_str)
 
 
-def _style(number=0, bold=False, selected=False, colors=False):
-    style = curses.color_pair(number) if colors and number else 0
-    if bold:
-        style |= curses.A_BOLD
-    if selected:
-        style |= curses.A_REVERSE
-    return style
+_ensure_textual_path()
+
+from rich.console import Group  # noqa: E402
+from rich.syntax import Syntax  # noqa: E402
+from rich.text import Text  # noqa: E402
+from textual import work  # noqa: E402
+from textual.app import App, ComposeResult  # noqa: E402
+from textual.binding import Binding  # noqa: E402
+from textual.containers import Horizontal, Vertical, VerticalScroll  # noqa: E402
+from textual.screen import Screen  # noqa: E402
+from textual.widgets import ListItem, ListView, Static  # noqa: E402
+
+from .runner import Result, _execute  # noqa: E402
 
 
-def _put(screen, row, column, value, style=0):
-    height, width = screen.getmaxyx()
-    if row < 0 or row >= height or column < 0 or column >= width - 1:
-        return column
-    value = str(value)
-    limit = width - column - 1
-    try:
-        screen.addnstr(row, column, value, limit, style)
-    except curses.error:
-        pass  # A resize can happen between measuring and drawing.
-    return column + min(len(value), limit)
+BG_COLOR = "#111820"
+ACCENT = "#00e5a0"
+BORDER_MUTED = "#4a5d73"
+TEXT_MUTED = "#7c93ad"
+FAIL_RED = "#f87171"
+WARN_AMBER = "#fbbf24"
+SELECT_BG = "#1c4a46"
+
+METHOD_HEX = {
+    "GET": "#38bdf8",
+    "POST": "#00e5a0",
+    "PATCH": "#f8fafc",
+    "PUT": "#f8fafc",
+    "DELETE": "#f43f5e",
+}
 
 
-def _bar(screen, row, style=0):
-    width = screen.getmaxyx()[1]
-    _put(screen, row, 0, " " * max(0, width - 1), style)
-
-
-def _redact_error(error):
+def _redact_error(error: Exception) -> str:
     detail = f"{type(error).__name__}: {error}"
     for key, value in os.environ.items():
-        if value and len(value) >= 8 and any(word in key.upper() for word in ("SECRET", "TOKEN", "KEY", "PASSWORD")):
+        if value and len(value) >= 8 and any(w in key.upper() for w in ("SECRET", "TOKEN", "KEY", "PASSWORD")):
             detail = detail.replace(value, "[redacted]")
     return detail
 
 
-def _worker(base_url, checks, before_each, indices, events, cancel):
-    for index in indices:
-        if cancel.is_set():
-            break
-        events.put(("active", index))
-        try:
-            result = _execute(base_url, checks[index], before_each)
-        except Exception as error:
-            result = Result(checks[index], None, False, _redact_error(error), "")
-        events.put(("result", index, result))
-    events.put(("done",))
-
-
-def _response_lines(result, width):
-    if result is None:
-        return ["Press Enter to run this check, or a to run all checks."]
-    lines = [result.detail, ""]
-    if not result.body:
-        lines.append("(empty response)")
-    else:
-        body = result.body[:200000]
-        try:
-            body = json.dumps(json.loads(body), indent=2, ensure_ascii=False)
-        except (ValueError, TypeError):
-            pass
-        lines.extend(body.splitlines())
-        if len(result.body) > 200000:
-            lines.append("... response truncated for display")
-    wrapped = []
-    for line in lines:
-        wrapped.extend(textwrap.wrap(line.expandtabs(4), width=max(1, width - 3),
-                                     replace_whitespace=False, drop_whitespace=False) or [""])
-    return wrapped
-
-
-def _draw(screen, base_url, checks, results, selected, list_top, detail_scroll,
-          notice, busy, active, completed, run_total, canceling, colors):
-    screen.erase()
-    height, width = screen.getmaxyx()
-    if height < 1 or width < 2:
-        screen.refresh()
-        return 0, 0, 0
-
-    passed = sum(result.passed for result in results.values())
-    failed = len(results) - passed
-    pending = len(checks) - len(results)
-    _bar(screen, 0, curses.A_REVERSE | curses.A_BOLD)
-    _put(screen, 0, 1, "SMOKE TEST", curses.A_REVERSE | curses.A_BOLD)
-    row = 1
-    if height > 4 or not notice:
-        _put(screen, row, 1, base_url, _style(MUTED_COLOR, colors=colors))
-        row += 1
-    if notice:
-        notice_lines = textwrap.wrap(notice, width=max(1, width - 3)) or [notice]
-        for line in notice_lines[:3 if height >= 12 else 1]:
-            _bar(screen, row, _style(3, bold=True, colors=colors))
-            _put(screen, row, 1, line, _style(3, bold=True, colors=colors))
-            row += 1
-    _put(screen, row, 1, f"{passed} PASS", _style(PASS_COLOR, bold=True, colors=colors))
-    x = 9
-    _put(screen, row, x, f"{failed} FAIL", _style(FAIL_COLOR, bold=True, colors=colors))
-    _put(screen, row, x + 10, f"{pending} PENDING", _style(MUTED_COLOR, colors=colors))
-    row += 1
-
-    methods = list(dict.fromkeys(check.method.upper() for check in checks))
-    x = _put(screen, row, 1, "COVERAGE  ", curses.A_BOLD)
-    for method in methods:
-        total = sum(check.method.upper() == method for check in checks)
-        done = sum(checks[index].method.upper() == method for index in results)
-        label = f"{method} {done}/{total}  "
-        x = _put(screen, row, x, label, _style(METHOD_COLORS.get(method, 0), bold=True, colors=colors))
-    row += 1
-
-    if busy:
-        label = "Stopping after current check" if canceling else f"RUNNING {completed}/{run_total}"
-        if active is not None and not canceling:
-            label += f"  {checks[active].method.upper()} {checks[active].path}"
-        _put(screen, row, 1, label, _style(3, bold=True, colors=colors))
-        row += 1
-    elif height >= 12:
-        _put(screen, row, 1, "READY", _style(MUTED_COLOR, bold=True, colors=colors))
-        row += 1
-
-    footer = height - 1
-    _bar(screen, footer, curses.A_REVERSE)
-    help_text = "j/k select  Enter run  a all  [/] response  q quit"
-    if width < 48:
-        help_text = "j/k  Enter  a all  [/]  q"
-    _put(screen, footer, 1, help_text, curses.A_REVERSE)
-
-    if row >= footer:
-        screen.refresh()
-        return 0, 0, 0
-    _put(screen, row, 1, f"CHECKS  {len(checks)}", curses.A_BOLD)
-    row += 1
-    available = max(0, footer - row)
-    list_height = min(len(checks), max(1, (available - 2) // 2)) if available else 0
-    list_top = min(max(0, list_top), max(0, len(checks) - list_height))
-    if selected < list_top:
-        list_top = selected
-    elif selected >= list_top + list_height and list_height:
-        list_top = selected - list_height + 1
-
-    for offset in range(list_height):
-        index = list_top + offset
-        check = checks[index]
-        result = results.get(index)
-        is_selected = index == selected
-        style = _style(selected=is_selected)
-        if is_selected:
-            _bar(screen, row + offset, style)
-        x = _put(screen, row + offset, 1, ">" if is_selected else " ", style)
-        x = _put(screen, row + offset, x + 1, f"{check.method.upper():<7}",
-                 _style(METHOD_COLORS.get(check.method.upper(), 0), bold=True,
-                        selected=is_selected, colors=colors))
-        if busy and active == index:
-            marker, color = "RUN", 3
-        elif result:
-            marker, color = ("PASS", PASS_COLOR) if result.passed else ("FAIL", FAIL_COLOR)
-        else:
-            marker, color = ("WAIT", MUTED_COLOR)
-        x = _put(screen, row + offset, x, f"{marker:<5}",
-                 _style(color, bold=True, selected=is_selected, colors=colors))
-        code = str(result.status) if result and result.status is not None else "---"
-        x = _put(screen, row + offset, x, f"{code:<4}", style)
-        _put(screen, row + offset, x, check.path, style)
-
-    detail_row = row + list_height
-    if detail_row < footer:
-        _put(screen, detail_row, 1, "RESPONSE  " + checks[selected].name,
-             curses.A_BOLD)
-        detail_row += 1
-    detail_height = max(0, footer - detail_row)
-    result = results.get(selected)
-    lines = _response_lines(result, width)
-    if busy and active == selected and result is None:
-        lines = ["Running request and fixture setup..."]
-    detail_scroll = min(max(0, detail_scroll), max(0, len(lines) - detail_height))
-    for offset, line in enumerate(lines[detail_scroll:detail_scroll + detail_height]):
-        color = FAIL_COLOR if result and not result.passed and offset == 0 and detail_scroll == 0 else 0
-        _put(screen, detail_row + offset, 1, line, _style(color, colors=colors))
-    screen.refresh()
-    return list_top, detail_height, max(0, len(lines) - detail_height)
-
-
-def _batch_report(results, width):
-    lines = []
-    for number, result in enumerate(results, 1):
-        check = result.check
-        status = f"HTTP {result.status}" if result.status else "No HTTP response"
-        outcome = "PASS" if result.passed else "FAIL"
-        heading = f"{number}. {outcome}  {check.method} {check.path}  {status}"
-        lines.extend(textwrap.wrap(heading, width))
-        if not result.passed:
-            lines.extend(textwrap.wrap(result.detail, width))
-        message = result.body.strip()
-        try:
-            data = json.loads(message)
-        except ValueError:
-            data = None
-        if isinstance(data, dict):
-            for key in ("message", "error", "detail"):
-                if isinstance(data.get(key), str) and data[key]:
-                    message = data[key]
-                    break
-        if len(message) > 2000:
-            message = message[:2000] + " … (truncated)"
-        for line in message.splitlines():
-            lines.extend(textwrap.wrap(line, width) or [""])
-        lines.append("")
-    passed = sum(result.passed for result in results)
-    lines.extend(textwrap.wrap(
-        f"Ran {len(results)} checks in sequence. {passed} passed, {len(results) - passed} failed.", width))
-    return lines
-
-
-def _show_batch_report(screen, results):
-    top = 0
-    last_width = None
-    while True:
-        height, width = screen.getmaxyx()
-        if width != last_width:
-            lines = _batch_report(results, max(1, width - 3))
-            last_width = width
-        page = max(1, height - 2)
-        end = max(0, len(lines) - page)
-        top = min(max(0, top), end)
-        screen.erase()
-        _put(screen, 0, 1, "RUN ALL REPORT", curses.A_BOLD)
-        for row, line in enumerate(lines[top:top + page], 1):
-            _put(screen, row, 1, line)
-        _put(screen, height - 1, 1, "Enter back  ↑/↓ scroll  PgUp/PgDn page  q quit", curses.A_REVERSE)
-        screen.refresh()
-        key = screen.getch()
-        if key == ord("q"):
-            return True
-        if key in (27, 10, 13, curses.KEY_ENTER):
-            return False
-        if key in (curses.KEY_DOWN, ord("j")):
-            top += 1
-        elif key in (curses.KEY_UP, ord("k")):
-            top -= 1
-        elif key in (curses.KEY_NPAGE, ord("]")):
-            top += page
-        elif key in (curses.KEY_PPAGE, ord("[")):
-            top -= page
-        elif key == curses.KEY_END:
-            top = end
-        elif key == curses.KEY_HOME:
-            top = 0
-
-
-def tui(screen, base_url, checks, before_each, notice=None):
-    """Display checks and execute them without blocking terminal redraws."""
+def _format_body(body: str) -> tuple[str, bool]:
+    """Return (formatted_text, is_json)."""
+    if not body:
+        return ("(empty response)", False)
+    clipped = body[:200000]
     try:
-        curses.curs_set(0)
-    except curses.error:
-        pass
-    colors = _colors()
-    screen.keypad(True)
-    screen.timeout(100)
-    selected = 0
-    list_top = 0
-    detail_scroll = 0
-    results = {}
-    events = Queue()
-    cancel = Event()
-    busy = False
-    canceling = False
-    active = None
-    completed = 0
-    run_total = 0
-    batch_requested = False
+        parsed = json.loads(clipped)
+        formatted = json.dumps(parsed, indent=2, ensure_ascii=False)
+        if len(body) > 200000:
+            formatted += "\n... response truncated for display"
+        return (formatted, True)
+    except (ValueError, TypeError):
+        if len(body) > 200000:
+            clipped += "\n... response truncated for display"
+        return (clipped, False)
 
-    while True:
-        try:
-            while True:
-                event = events.get_nowait()
-                if event[0] == "active":
-                    active = event[1]
-                    results.pop(active, None)
-                    if run_total > 1:
-                        selected = active
-                        detail_scroll = 0
-                elif event[0] == "result":
-                    results[event[1]] = event[2]
-                    completed += 1
-                    active = None
+
+def _keycap_line(pairs: list[tuple[str, str]], width: int) -> Text:
+    """Render styled keycaps with adaptive spacing."""
+    compact = width < 46
+    gap = "   " if width >= 66 else ("  " if width >= 52 else " ")
+    text = Text()
+    for idx, (key, action) in enumerate(pairs):
+        text.append(f" {key} ", style="bold #111820 on #e2e8f0")
+        if not compact:
+            text.append(f" {action}", style=TEXT_MUTED)
+        if idx < len(pairs) - 1:
+            text.append(gap)
+    return text
+
+
+def _build_check_row_text(check, result: Result | None, selected: bool, running: bool) -> Text:
+    line = Text(no_wrap=True, overflow="ellipsis")
+    cursor = "> " if selected else "  "
+    text_style = "bold #f8fafc" if selected else "#e2e8f0"
+    line.append(cursor, style=f"bold {ACCENT}" if selected else text_style)
+    line.append(f"{check.method.upper():<7}", style=text_style)
+
+    if result is not None:
+        if result.passed:
+            line.append(" PASS ", style="bold #0d151c on #00e5a0")
+        else:
+            line.append(" FAIL ", style="bold #0d151c on #f87171")
+    elif running:
+        line.append(" RUN  ", style="bold #0d151c on #fbbf24")
+    else:
+        line.append(" WAIT ", style=f"bold {TEXT_MUTED}")
+
+    code = str(result.status) if result and result.status is not None else "---"
+    line.append(f"  {code:>3}  ", style=text_style)
+    line.append(check.path, style=text_style)
+    return line
+
+
+class CheckRow(ListItem):
+    """Single endpoint check row inside the CHECKS panel."""
+
+    def __init__(self, index: int, check) -> None:
+        super().__init__()
+        self.check_index = index
+        self.check = check
+        self._label = Static("", classes="check-row-label")
+
+    def compose(self) -> ComposeResult:
+        yield self._label
+
+    def update_row(self, result: Result | None, selected: bool, running: bool) -> None:
+        self.set_class(selected, "is-selected")
+        self._label.update(_build_check_row_text(self.check, result, selected, running))
+
+
+class BatchReportScreen(Screen[bool]):
+    """Full-screen Run All Report with pretty-printed JSON and smooth scrolling."""
+
+    BINDINGS = [
+        Binding("enter", "back", "Back", show=False),
+        Binding("escape", "back", "Back", show=False),
+        Binding("q", "quit_app", "Quit", show=False),
+        Binding("j", "scroll_down", "Down", show=False),
+        Binding("down", "scroll_down", "Down", show=False),
+        Binding("k", "scroll_up", "Up", show=False),
+        Binding("up", "scroll_up", "Up", show=False),
+        Binding("]", "page_down", "Page Down", show=False),
+        Binding("pagedown", "page_down", "Page Down", show=False),
+        Binding("[", "page_up", "Page Up", show=False),
+        Binding("pageup", "page_up", "Page Up", show=False),
+    ]
+
+    def __init__(self, results: list[Result]) -> None:
+        super().__init__()
+        self.results = results
+
+    def compose(self) -> ComposeResult:
+        box = Vertical(id="report-box")
+        box.border_title = " RUN ALL REPORT "
+        with box:
+            yield Static(id="report-summary")
+            with VerticalScroll(id="report-scroll"):
+                yield Static(id="report-content")
+        yield Static(id="report-footer")
+
+    def on_mount(self) -> None:
+        passed = sum(r.passed for r in self.results)
+        failed = len(self.results) - passed
+        summary = Text()
+        summary.append(f"Ran {len(self.results)} checks in sequence   ", style="bold #f8fafc")
+        summary.append(f"{passed} PASS", style=f"bold {ACCENT}")
+        summary.append("   ")
+        summary.append(f"{failed} FAIL", style=f"bold {FAIL_RED}")
+        self.query_one("#report-summary", Static).update(summary)
+
+        renderables = []
+        for idx, res in enumerate(self.results, 1):
+            heading = Text()
+            heading.append(f"{idx:>2}. ", style=f"bold {TEXT_MUTED}")
+            if res.passed:
+                heading.append(" PASS ", style="bold #0d151c on #00e5a0")
+            else:
+                heading.append(" FAIL ", style="bold #0d151c on #f87171")
+            heading.append(f"  {res.check.method.upper():<6} {res.check.path}  ", style="bold #f8fafc")
+            if res.status is not None:
+                pill_style = "bold #0d151c on #00e5a0" if res.passed else "bold #0d151c on #f87171"
+                heading.append(f" HTTP {res.status} ", style=pill_style)
+            else:
+                heading.append(" NO HTTP ", style="bold #0d151c on #f87171")
+            renderables.append(heading)
+
+            if not res.passed and res.detail:
+                renderables.append(Text(f"    {res.detail}", style=f"bold {FAIL_RED}"))
+
+            body = res.body.strip()
+            if body:
+                formatted, is_json = _format_body(body)
+                if len(formatted) > 2500:
+                    formatted = formatted[:2500] + "\n... (truncated)"
+                if is_json:
+                    renderables.append(
+                        Syntax(
+                            formatted,
+                            "json",
+                            theme="monokai",
+                            line_numbers=False,
+                            background_color=BG_COLOR,
+                            word_wrap=True,
+                            padding=(0, 4),
+                        )
+                    )
                 else:
-                    busy = False
-                    active = None
-                    if canceling:
-                        return
-                    if batch_requested:
-                        ordered = [results[index] for index in range(len(checks))]
-                        if _show_batch_report(screen, ordered):
-                            return
-        except Empty:
-            pass
+                    renderables.append(Text(f"    {formatted}", style="#cbd5e1"))
+            renderables.append(Text(""))
 
-        list_top, detail_height, max_scroll = _draw(
-            screen, base_url, checks, results, selected, list_top, detail_scroll,
-            notice, busy, active, completed, run_total, canceling, colors,
-        )
-        detail_scroll = min(detail_scroll, max_scroll)
-        key = screen.getch()
-        if key in (ord("q"), 27):
-            if not busy:
-                return
-            cancel.set()
-            canceling = True
-        elif key in (curses.KEY_DOWN, ord("j")):
-            selected = min(len(checks) - 1, selected + 1)
-            detail_scroll = 0
-        elif key in (curses.KEY_UP, ord("k")):
-            selected = max(0, selected - 1)
-            detail_scroll = 0
-        elif key in (ord("["), curses.KEY_PPAGE):
-            detail_scroll = max(0, detail_scroll - max(1, detail_height))
-        elif key in (ord("]"), curses.KEY_NPAGE):
-            detail_scroll = min(max_scroll, detail_scroll + max(1, detail_height))
-        elif not busy and key in (ord("a"), ord("A"), 10, 13, curses.KEY_ENTER):
-            batch_requested = key in (ord("a"), ord("A"))
-            indices = list(range(len(checks))) if batch_requested else [selected]
-            cancel.clear()
-            canceling = False
-            busy = True
-            active = None
-            completed = 0
-            run_total = len(indices)
-            Thread(target=_worker, args=(base_url, checks, before_each, indices, events, cancel),
-                   daemon=True).start()
+        self.query_one("#report-content", Static).update(Group(*renderables))
+        self._update_footer()
+
+    def on_resize(self) -> None:
+        self._update_footer()
+
+    def _update_footer(self) -> None:
+        controls = [("Enter", "back"), ("↑/↓", "scroll"), ("PgUp/PgDn", "page"), ("q", "quit")]
+        self.query_one("#report-footer", Static).update(_keycap_line(controls, self.size.width))
+
+    def action_back(self) -> None:
+        self.dismiss(False)
+
+    def action_quit_app(self) -> None:
+        self.dismiss(True)
+
+    def action_scroll_down(self) -> None:
+        self.query_one("#report-scroll", VerticalScroll).scroll_down(animate=False)
+
+    def action_scroll_up(self) -> None:
+        self.query_one("#report-scroll", VerticalScroll).scroll_up(animate=False)
+
+    def action_page_down(self) -> None:
+        self.query_one("#report-scroll", VerticalScroll).scroll_page_down(animate=False)
+
+    def action_page_up(self) -> None:
+        self.query_one("#report-scroll", VerticalScroll).scroll_page_up(animate=False)
+
+
+class FlaskFumeApp(App[None]):
+    """Responsive FlaskFUME TUI supporting wide side-by-side and slim vertical splits."""
+
+    CSS = """
+    Screen {
+        background: #111820;
+        color: #e2e8f0;
+        layout: vertical;
+        padding: 0 1;
+    }
+
+    #header-box {
+        border: round #4a5d73;
+        border-title-align: left;
+        border-title-color: #0d151c;
+        border-title-background: #00e5a0;
+        border-title-style: bold;
+        background: #111820;
+        height: 3;
+        padding: 0 1;
+        margin-bottom: 1;
+    }
+
+    Screen.slim #header-box {
+        height: 4;
+    }
+
+    #header-top {
+        height: 1;
+        width: 100%;
+    }
+
+    #url-label {
+        width: 1fr;
+        color: #00e5a0;
+    }
+
+    #header-right {
+        width: auto;
+        content-align: right middle;
+    }
+
+    #header-counts-slim {
+        display: none;
+        height: 1;
+        width: 100%;
+    }
+
+    Screen.slim #header-counts-slim {
+        display: block;
+    }
+
+    #coverage-box {
+        border: round #4a5d73;
+        border-title-align: left;
+        border-title-color: #7c93ad;
+        border-title-style: bold;
+        background: #111820;
+        height: auto;
+        padding: 0 1;
+        margin-bottom: 1;
+    }
+
+    #notice-bar {
+        display: none;
+        height: auto;
+        color: #fbbf24;
+        text-style: bold;
+        padding: 0 1;
+        margin-bottom: 1;
+    }
+
+    #notice-bar.visible {
+        display: block;
+    }
+
+    #workspace {
+        layout: horizontal;
+        height: 1fr;
+        width: 100%;
+    }
+
+    Screen.slim #workspace {
+        layout: vertical;
+    }
+
+    #checks-box {
+        border: round #00e5a0;
+        border-title-align: left;
+        border-title-color: #00e5a0;
+        border-title-style: bold;
+        background: #111820;
+        width: 1fr;
+        height: 1fr;
+        padding: 0 1;
+        margin-right: 1;
+    }
+
+    Screen.slim #checks-box {
+        width: 100%;
+        height: auto;
+        max-height: 55%;
+        margin-right: 0;
+        margin-bottom: 1;
+    }
+
+    #checks-list {
+        background: #111820;
+        border: none;
+        height: 1fr;
+        scrollbar-size: 1 1;
+        scrollbar-color: #3b4b5c;
+        scrollbar-background: #111820;
+    }
+
+    Screen.slim #checks-list {
+        height: auto;
+        max-height: 12;
+    }
+
+    CheckRow {
+        background: #111820;
+        padding: 0 1;
+        height: 1;
+    }
+
+    CheckRow:hover {
+        background: #182736;
+    }
+
+    CheckRow.is-selected {
+        background: #1c4a46;
+    }
+
+    #checks-list > ListItem.--highlight {
+        background: #1c4a46;
+    }
+
+    .check-row-label {
+        width: 100%;
+        height: 1;
+    }
+
+    #response-box {
+        border: round #4a5d73;
+        border-title-align: left;
+        border-title-color: #7c93ad;
+        border-title-style: bold;
+        background: #111820;
+        width: 1fr;
+        height: 1fr;
+        padding: 0 1;
+    }
+
+    Screen.slim #response-box {
+        width: 100%;
+        height: 1fr;
+    }
+
+    #response-header {
+        height: 2;
+        width: 100%;
+        border-bottom: solid #2a3848;
+        padding: 0 1;
+    }
+
+    #response-route {
+        width: 1fr;
+        color: #f8fafc;
+        text-style: bold;
+    }
+
+    #response-badge {
+        width: auto;
+        content-align: right middle;
+    }
+
+    #response-scroll {
+        height: 1fr;
+        width: 100%;
+        padding: 1 0 0 0;
+        background: #111820;
+        scrollbar-size: 1 1;
+        scrollbar-color: #3b4b5c;
+        scrollbar-background: #111820;
+    }
+
+    #response-body {
+        width: 100%;
+    }
+
+    #footer-bar {
+        height: 1;
+        width: 100%;
+        margin-top: 1;
+        background: #111820;
+    }
+
+    #report-box {
+        border: round #00e5a0;
+        border-title-align: left;
+        border-title-color: #0d151c;
+        border-title-background: #00e5a0;
+        border-title-style: bold;
+        background: #111820;
+        height: 1fr;
+        padding: 0 1;
+    }
+
+    #report-summary {
+        height: 2;
+        border-bottom: solid #2a3848;
+        padding: 0 1;
+    }
+
+    #report-scroll {
+        height: 1fr;
+        padding: 1 0 0 0;
+        background: #111820;
+        scrollbar-size: 1 1;
+        scrollbar-color: #3b4b5c;
+        scrollbar-background: #111820;
+    }
+
+    #report-footer {
+        height: 1;
+        margin-top: 1;
+        background: #111820;
+    }
+    """
+
+    BINDINGS = [
+        Binding("j", "cursor_down", "Next", show=False),
+        Binding("down", "cursor_down", "Next", show=False),
+        Binding("k", "cursor_up", "Prev", show=False),
+        Binding("up", "cursor_up", "Prev", show=False),
+        Binding("enter", "run_selected", "Run", show=False),
+        Binding("a", "run_all", "Run All", show=False),
+        Binding("A", "run_all", "Run All", show=False),
+        Binding("[", "response_up", "Page Up", show=False),
+        Binding("pageup", "response_up", "Page Up", show=False),
+        Binding("]", "response_down", "Page Down", show=False),
+        Binding("pagedown", "response_down", "Page Down", show=False),
+        Binding("q", "quit_or_cancel", "Quit", show=False),
+        Binding("escape", "quit_or_cancel", "Quit", show=False),
+    ]
+
+    def __init__(self, base_url: str, checks, before_each, notice: str | None = None) -> None:
+        super().__init__()
+        self.base_url = base_url
+        self.checks = list(checks)
+        self.before_each = before_each
+        self.notice = notice
+        self.results: dict[int, Result] = {}
+        self.selected_index = 0
+        self.busy = False
+        self.canceling = False
+        self.active_index: int | None = None
+        self.completed = 0
+        self.run_total = 0
+        self._cancel_event = Event()
+        self._rows: list[CheckRow] = []
+
+    def compose(self) -> ComposeResult:
+        header = Vertical(id="header-box")
+        header.border_title = " FlaskFUME "
+        with header:
+            with Horizontal(id="header-top"):
+                yield Static(self.base_url, id="url-label")
+                yield Static(id="header-right")
+            yield Static(id="header-counts-slim")
+
+        coverage = Vertical(id="coverage-box")
+        coverage.border_title = " COVERAGE "
+        with coverage:
+            yield Static(id="coverage-body")
+
+        yield Static(self.notice or "", id="notice-bar", classes="visible" if self.notice else "")
+
+        with Vertical(id="workspace"):
+            checks_box = Vertical(id="checks-box")
+            checks_box.border_title = f" CHECKS ({len(self.checks)}) "
+            with checks_box:
+                self._rows = [CheckRow(i, c) for i, c in enumerate(self.checks)]
+                yield ListView(*self._rows, id="checks-list")
+
+            response_box = Vertical(id="response-box")
+            response_box.border_title = " RESPONSE "
+            with response_box:
+                with Horizontal(id="response-header"):
+                    yield Static(id="response-route")
+                    yield Static(id="response-badge")
+                with VerticalScroll(id="response-scroll"):
+                    yield Static(id="response-body")
+
+        yield Static(id="footer-bar")
+
+    def on_mount(self) -> None:
+        self._apply_responsive_mode()
+        self._refresh_all()
+        list_view = self.query_one("#checks-list", ListView)
+        if self.checks:
+            list_view.index = 0
+        list_view.focus()
+
+    def on_resize(self) -> None:
+        self._apply_responsive_mode()
+        self._refresh_header()
+        self._refresh_coverage()
+        self._refresh_footer()
+
+    def _is_slim(self) -> bool:
+        return self.size.width < 88
+
+    def _apply_responsive_mode(self) -> None:
+        self.screen.set_class(self._is_slim(), "slim")
+
+    def _refresh_all(self) -> None:
+        self._refresh_header()
+        self._refresh_coverage()
+        self._refresh_rows()
+        self._refresh_response()
+        self._refresh_footer()
+
+    def _refresh_header(self) -> None:
+        passed = sum(r.passed for r in self.results.values())
+        failed = len(self.results) - passed
+        pending = len(self.checks) - len(self.results)
+
+        if self.busy:
+            if self.canceling:
+                state_text, state_style = "● STOPPING", f"bold {WARN_AMBER}"
+            else:
+                state_text, state_style = f"● RUNNING {self.completed}/{self.run_total}", f"bold {WARN_AMBER}"
+        else:
+            state_text, state_style = "● READY", f"bold {ACCENT}"
+
+        counts = Text()
+        counts.append(f"{passed} PASS", style=f"bold {ACCENT}")
+        counts.append("   ")
+        counts.append(f"{failed} FAIL", style=f"bold {FAIL_RED}")
+        counts.append("   ")
+        counts.append(f"{pending} PENDING", style=TEXT_MUTED)
+
+        if self._is_slim():
+            self.query_one("#header-right", Static).update(Text(state_text, style=state_style))
+            self.query_one("#header-counts-slim", Static).update(counts)
+        else:
+            combined = Text()
+            combined.append(state_text, style=state_style)
+            combined.append("   ")
+            combined.append_text(counts)
+            self.query_one("#header-right", Static).update(combined)
+
+    def _refresh_coverage(self) -> None:
+        methods = list(dict.fromkeys(c.method.upper() for c in self.checks))
+        items = []
+        for method in methods:
+            indices = [i for i, c in enumerate(self.checks) if c.method.upper() == method]
+            done = sum(i in self.results for i in indices)
+            items.append((f"{method} {done}/{len(indices)}", METHOD_HEX.get(method, "#f8fafc")))
+
+        inner_w = max(20, self.size.width - 8)
+        single_len = sum(len(lbl) for lbl, _ in items) + 3 * max(0, len(items) - 1)
+        if single_len <= inner_w or len(items) < 4:
+            rows = [items]
+        else:
+            mid = (len(items) + 1) // 2
+            rows = [items[:mid], items[mid:]]
+
+        out = Text()
+        for r_idx, row_items in enumerate(rows):
+            if r_idx > 0:
+                out.append("\n")
+            for idx, (label, color) in enumerate(row_items):
+                out.append(label, style=f"bold {color}")
+                if idx < len(row_items) - 1:
+                    out.append("   ")
+        self.query_one("#coverage-body", Static).update(out)
+
+    def _refresh_rows(self) -> None:
+        for i, row in enumerate(self._rows):
+            row.update_row(
+                self.results.get(i),
+                selected=(i == self.selected_index),
+                running=(self.busy and self.active_index == i),
+            )
+
+    def _refresh_response(self) -> None:
+        if not self.checks:
+            return
+        check = self.checks[self.selected_index]
+        result = self.results.get(self.selected_index)
+
+        self.query_one("#response-route", Static).update(check.name)
+
+        badge = Text()
+        if result is not None and result.status is not None:
+            pill_style = "bold #0d151c on #00e5a0" if result.passed else "bold #0d151c on #f87171"
+            badge.append(f" HTTP {result.status} ", style=pill_style)
+        elif self.busy and self.active_index == self.selected_index:
+            badge.append(" RUNNING ", style="bold #0d151c on #fbbf24")
+        self.query_one("#response-badge", Static).update(badge)
+
+        body_widget = self.query_one("#response-body", Static)
+        if self.busy and self.active_index == self.selected_index and result is None:
+            body_widget.update(Text("Running request…", style=f"bold {WARN_AMBER}"))
+            return
+        if result is None:
+            body_widget.update(
+                Text("Press Enter to run this check, or a to run all checks.", style=TEXT_MUTED)
+            )
+            return
+
+        parts = []
+        if not result.passed and result.detail:
+            parts.append(Text(result.detail, style=f"bold {FAIL_RED}"))
+            if result.body:
+                parts.append(Text(""))
+
+        formatted, is_json = _format_body(result.body)
+        if is_json:
+            parts.append(
+                Syntax(
+                    formatted,
+                    "json",
+                    theme="monokai",
+                    line_numbers=True,
+                    background_color=BG_COLOR,
+                    word_wrap=True,
+                )
+            )
+        else:
+            parts.append(Text(formatted, style="#cbd5e1"))
+
+        body_widget.update(Group(*parts) if len(parts) > 1 else parts[0])
+
+    def _refresh_footer(self) -> None:
+        controls = [("j/k", "select"), ("Enter", "run"), ("a", "all"), ("[/]", "response"), ("q", "quit")]
+        self.query_one("#footer-bar", Static).update(_keycap_line(controls, self.size.width))
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        if isinstance(event.item, CheckRow):
+            self.selected_index = event.item.check_index
+            self._refresh_rows()
+            self._refresh_response()
+            self.query_one("#response-scroll", VerticalScroll).scroll_home(animate=False)
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if isinstance(event.item, CheckRow):
+            self.selected_index = event.item.check_index
+            self.action_run_selected()
+
+    def action_cursor_down(self) -> None:
+        if not self.checks:
+            return
+        self.selected_index = min(len(self.checks) - 1, self.selected_index + 1)
+        self.query_one("#checks-list", ListView).index = self.selected_index
+        self._refresh_rows()
+        self._refresh_response()
+
+    def action_cursor_up(self) -> None:
+        if not self.checks:
+            return
+        self.selected_index = max(0, self.selected_index - 1)
+        self.query_one("#checks-list", ListView).index = self.selected_index
+        self._refresh_rows()
+        self._refresh_response()
+
+    def action_response_down(self) -> None:
+        self.query_one("#response-scroll", VerticalScroll).scroll_page_down(animate=False)
+
+    def action_response_up(self) -> None:
+        self.query_one("#response-scroll", VerticalScroll).scroll_page_up(animate=False)
+
+    def action_quit_or_cancel(self) -> None:
+        if not self.busy:
+            self.exit()
+            return
+        self._cancel_event.set()
+        self.canceling = True
+        self._refresh_header()
+
+    def action_run_selected(self) -> None:
+        if self.busy or not self.checks:
+            return
+        self._start_run([self.selected_index], batch=False)
+
+    def action_run_all(self) -> None:
+        if self.busy or not self.checks:
+            return
+        self._start_run(list(range(len(self.checks))), batch=True)
+
+    def _start_run(self, indices: list[int], batch: bool) -> None:
+        self._cancel_event.clear()
+        self.busy = True
+        self.canceling = False
+        self.active_index = None
+        self.completed = 0
+        self.run_total = len(indices)
+        self._refresh_all()
+        self._run_checks_worker(indices, batch)
+
+    @work(thread=True)
+    def _run_checks_worker(self, indices: list[int], batch: bool) -> None:
+        for index in indices:
+            if self._cancel_event.is_set():
+                break
+            self.call_from_thread(self._on_check_started, index, batch)
+            try:
+                result = _execute(self.base_url, self.checks[index], self.before_each)
+            except Exception as error:
+                result = Result(self.checks[index], None, False, _redact_error(error), "")
+            self.call_from_thread(self._on_check_finished, index, result)
+        self.call_from_thread(self._on_run_complete, batch)
+
+    def _on_check_started(self, index: int, batch: bool) -> None:
+        self.active_index = index
+        self.results.pop(index, None)
+        if batch:
+            self.selected_index = index
+            self.query_one("#checks-list", ListView).index = index
+        self._refresh_all()
+
+    def _on_check_finished(self, index: int, result: Result) -> None:
+        self.results[index] = result
+        self.completed += 1
+        self.active_index = None
+        self._refresh_all()
+
+    def _on_run_complete(self, batch: bool) -> None:
+        self.busy = False
+        self.active_index = None
+        if self.canceling:
+            self.exit()
+            return
+        self._refresh_all()
+        if batch:
+            ordered = [self.results[i] for i in range(len(self.checks)) if i in self.results]
+            self.push_screen(BatchReportScreen(ordered), self._on_report_closed)
+
+    def _on_report_closed(self, should_quit: bool | None) -> None:
+        if should_quit:
+            self.exit()
+
+
+def run_tui(base_url: str, checks, before_each, notice: str | None = None) -> None:
+    """Launch the FlaskFUME Textual dashboard."""
+    FlaskFumeApp(base_url, checks, before_each, notice=notice).run()

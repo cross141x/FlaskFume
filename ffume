@@ -1,0 +1,46 @@
+#!/bin/sh
+# Resolve the FlaskFUME tool location while honoring -p/--path or the caller's working directory.
+tool_path=$(command -v python3) || exit 1
+tool_root=$("$tool_path" -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve().parent)' "$0") || exit 1
+project_dir="."
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "-p" ] || [ "$prev" = "--path" ]; then
+        project_dir=$arg
+        prev=""
+        continue
+    fi
+    case "$arg" in
+        -p|--path)
+            prev=$arg
+            ;;
+        --path=*)
+            project_dir=${arg#--path=}
+            ;;
+    esac
+done
+case "$project_dir" in
+    "~") project_dir=$HOME ;;
+    "~/"*) project_dir="$HOME/${project_dir#"~/"}" ;;
+esac
+found_venv=0
+for interpreter in "$project_dir/venv/bin/python" "$project_dir/.venv/bin/python"; do
+    if [ -x "$interpreter" ]; then
+        tool_path=$interpreter
+        found_venv=1
+        break
+    fi
+done
+if [ "$found_venv" -eq 0 ]; then
+    if [ -x "$tool_root/.venv/bin/python" ]; then
+        tool_path="$tool_root/.venv/bin/python"
+    elif ! "$tool_path" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+        for candidate in /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+            if [ -x "$candidate" ] && "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+                tool_path=$candidate
+                break
+            fi
+        done
+    fi
+fi
+FLASKFUME_ROOT="$tool_root" PYTHONPATH="$tool_root${PYTHONPATH:+:$PYTHONPATH}" exec "$tool_path" -m smoke_test "$@"

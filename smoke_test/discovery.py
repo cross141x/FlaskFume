@@ -309,5 +309,5 @@ class FixtureBuilder:
                 else:
                     self._report(f"GET {prefix}", result)
             if name not in resolved:
-                raise RuntimeError(f"smoke-test fixture: could not resolve {name} for {check.name}; no usable resource ID was returned")
+                raise RuntimeError(f"FlaskFUME fixture: could not resolve {name} for {check.name}; no usable resource ID was returned")
         return values

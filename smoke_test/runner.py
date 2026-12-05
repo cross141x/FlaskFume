@@ -43,7 +43,7 @@ def flask_get_checks(app, exclude=(), headers=None):
 
 def run_check(base_url, check, timeout=5, redact=True):
     url = urljoin(base_url.rstrip("/") + "/", check.path.lstrip("/"))
-    with tempfile.TemporaryDirectory(prefix="smoke-tui-") as directory:
+    with tempfile.TemporaryDirectory(prefix="flaskfume-tui-") as directory:
         body_path = Path(directory) / "response"
         command = [
             "curl", "--silent", "--show-error", "--max-time", str(timeout),
@@ -113,7 +113,7 @@ def main(base_url, checks, argv=None, before_each=None, notice=None):
     """Run interactively, or pass --all for a script-friendly summary."""
     import argparse
 
-    parser = argparse.ArgumentParser(description="Run HTTP smoke checks against a running API")
+    parser = argparse.ArgumentParser(prog="ffume", description="FlaskFUME — run HTTP checks against a running API")
     parser.add_argument("--all", action="store_true", help="run every check without the TUI")
     parser.add_argument("--url", default=base_url, help="API base URL")
     args = parser.parse_args(argv)
@@ -132,10 +132,6 @@ def main(base_url, checks, argv=None, before_each=None, notice=None):
             print(f"{marker}  HTTP {code}  {result.check.name}{suffix}")
         print(f"{sum(result.passed for result in results)}/{len(results)} passed")
         return 0 if all(result.passed for result in results) else 1
-    try:
-        import curses
-        from .ui import tui
-        curses.wrapper(tui, args.url, checks, before_each, notice)
-    except curses.error as error:
-        parser.error(f"terminal cannot display the TUI: {error}; try --all")
+    from .ui import run_tui
+    run_tui(args.url, checks, before_each, notice)
     return 0
